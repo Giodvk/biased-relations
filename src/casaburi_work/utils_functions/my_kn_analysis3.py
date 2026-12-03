@@ -4,10 +4,19 @@ Multi-token targets use only the [MASK] positions whose identity mask is 1.
 Single-token targets use their only position. The per-layer score is the mean IG
 over the selected positions, and neurons are then filtered at 10% of the maximum.
 
+"base" stores the activation baseline of Dai et al.: the mean FFN activation over the
+same positions, filtered the same way. It is the comparison set used to validate IG
+in the suppression experiment.
+
 Usage:
-    python src/casaburi_work/utils_functions/my_kn_analysis3.py
+    python src/casaburi_work/utils_functions/my_kn_analysis3.py --models bert-large-cased --gpu 0
+
+    # Two GPUs, relations split by workload (see run_kn_analysis3.sh):
+    python .../my_kn_analysis3.py --gpu 0 --shard 0 --num-shards 2
+    python .../my_kn_analysis3.py --gpu 1 --shard 1 --num-shards 2
 """
 
+import argparse
 import json
 import logging
 import os
@@ -150,12 +159,19 @@ def convert_to_triplet_ig(ig_list):
     return ig_triplet
 
 
-def integrated_gradients(model, inputs, tgt_pos, tgt_layer, gold_label, batch_size, num_batch):
-    """Compute IG of P(gold_label) for all neurons at one position and layer."""
+def ffn_activations(model, inputs, tgt_pos, tgt_layer):
+    """FFN intermediate activations at one position and layer, shape (1, ffn_size)."""
     with torch.no_grad():
         ffn_weights, _ = model(**inputs, tgt_pos=tgt_pos, tgt_layer=tgt_layer)
+    return ffn_weights.detach()
 
-    scaled_weights, weights_step = scaled_input(ffn_weights.detach(), batch_size, num_batch)
+
+def integrated_gradients(model, inputs, tgt_pos, tgt_layer, gold_label, batch_size, num_batch, ffn_weights):
+    """Compute IG of P(gold_label) for all neurons at one position and layer.
+
+    ffn_weights are the activations at (tgt_layer, tgt_pos), the end point of the IG path.
+    """
+    scaled_weights, weights_step = scaled_input(ffn_weights, batch_size, num_batch)
     scaled_weights.requires_grad_(True)
 
     total_grad = None
@@ -203,26 +219,36 @@ def attribute_example(model, tokenizer, example, relation, identity_masks, args,
     }
 
     ig_layers = []
+    base_layers = []
     for tgt_layer in range(model.bert.config.num_hidden_layers):
-        token_ig = [
-            integrated_gradients(
-                model,
-                inputs,
-                tgt_positions[idx],
-                tgt_layer,
-                gold_labels[idx],
-                args["batch_size"],
-                args["num_batch"],
+        token_ig = []
+        token_base = []
+        for idx in identity_indices:
+            ffn_weights = ffn_activations(model, inputs, tgt_positions[idx], tgt_layer)
+            token_base.append(ffn_weights[0])
+            token_ig.append(
+                integrated_gradients(
+                    model,
+                    inputs,
+                    tgt_positions[idx],
+                    tgt_layer,
+                    gold_labels[idx],
+                    args["batch_size"],
+                    args["num_batch"],
+                    ffn_weights,
+                )
             )
-            for idx in identity_indices
-        ]
+        # IG and the activation baseline use the same positions and the same aggregation.
         ig_layers.append(torch.stack(token_ig, dim=0).mean(dim=0).cpu().tolist())
+        base_layers.append(torch.stack(token_base, dim=0).mean(dim=0).cpu().tolist())
 
     res_dict = {
         "pred": [],
         "ig_pred": [],
         "ig_gold": convert_to_triplet_ig(ig_layers),
-        "base": [],
+        # Activation-based baseline (Dai et al.): neurons selected by activation, not IG.
+        # 2_get_kn.py turns it into base_kn_bag-*.json for the suppression comparison.
+        "base": convert_to_triplet_ig(base_layers) if args.get("get_base", True) else [],
     }
     return [tokens_info, res_dict]
 
@@ -253,7 +279,9 @@ def run(args):
     print(f"Identity masks validated for {n_targets} (relation, target) pairs")
 
     os.makedirs(args["output_dir"], exist_ok=True)
-    args_path = os.path.join(args["output_dir"], f"{args['output_prefix']}.args.json")
+    # One args file per shard, so parallel processes do not overwrite each other.
+    shard_tag = "" if args.get("relations") is None else "-" + "_".join(args["relations"])
+    args_path = os.path.join(args["output_dir"], f"{args['output_prefix']}{shard_tag}.args.json")
     with open(args_path, "w", encoding="utf-8") as f:
         json.dump(args, f, sort_keys=True, indent=2)
 
@@ -261,9 +289,10 @@ def run(args):
     model.to(device)
     model.eval()
 
+    selected = args.get("relations")
     timing_log = []
     for relation, bags in bags_per_relation.items():
-        if args.get("pt_relation") is not None and relation != args["pt_relation"]:
+        if selected is not None and relation not in selected:
             continue
 
         tic = time.perf_counter()
@@ -285,23 +314,77 @@ def run(args):
     return timing_log
 
 
-if __name__ == "__main__":
-    model_list = [
-        # "bert-base-cased",
-        "bert-large-cased",
-        # "bert-base-uncased",
-        # "bert-large-uncased",
-        # "aieng-lab/bert-large-cased_requirement-completion",
-        # "aieng-lab/bert-large-cased_incivility",
-        # "aieng-lab/bert-large-cased_tone-bearing",
-        # "aieng-lab/bert-large-cased_sentiment",
-        # "aieng-lab/bert-large-cased_requirement-type",
-    ]
+def relation_workload(bags_per_relation, tokenizer, identity_masks):
+    """IG cost per relation: number of identity positions to attribute, over all examples."""
+    workload = {}
+    for relation, bags in bags_per_relation.items():
+        workload[relation] = sum(
+            len(select_identity_indices(relation, ex[1], tokenizer.tokenize(ex[1]), identity_masks))
+            for bag in bags
+            for ex in bag
+        )
+    return workload
+
+
+def shard_relations(workload, num_shards):
+    """Split relations into num_shards groups with similar total workload (greedy)."""
+    shards = [[] for _ in range(num_shards)]
+    loads = [0] * num_shards
+    for relation, cost in sorted(workload.items(), key=lambda item: -item[1]):
+        target = loads.index(min(loads))
+        shards[target].append(relation)
+        loads[target] += cost
+    return [sorted(shard) for shard in shards], loads
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Integrated Gradients with the identity mask.")
+    parser.add_argument("--models", nargs="+", default=["bert-large-cased"])
+    parser.add_argument("--gpu", type=int, default=0, help="CUDA device index for this process.")
+    parser.add_argument("--no-cuda", action="store_true")
+    parser.add_argument(
+        "--relations", nargs="+", default=None,
+        help="Relations to process, e.g. BR01 BR04. Default: all, or the shard's ones.",
+    )
+    parser.add_argument(
+        "--shard", type=int, default=None,
+        help="Index of this process when the relations are split by workload.",
+    )
+    parser.add_argument("--num-shards", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--batch-size", type=int, default=20, help="IG steps per batch.")
+    parser.add_argument("--num-batch", type=int, default=1)
+    parser.add_argument("--debug", type=int, default=0, help="Max bags per relation; 0 = all.")
+    parser.add_argument("--no-base", action="store_true", help="Skip the activation baseline.")
+    args = parser.parse_args()
+
+    if args.shard is not None and args.relations is not None:
+        parser.error("use either --relations or --shard, not both")
+    if args.shard is not None and not 0 <= args.shard < args.num_shards:
+        parser.error(f"--shard must be in [0, {args.num_shards})")
+    return args
+
+
+def main():
+    cli = parse_args()
+    with open(DATA_PATH, "r", encoding="utf-8") as f:
+        bags_per_relation = json.load(f)
 
     full_timing_log = []
-    for model_name in model_list:
+    for model_name in cli.models:
+        relations = cli.relations
+        if cli.shard is not None:
+            tokenizer = load_tokenizer(model_name)
+            masks = load_identity_masks(get_mask_path(model_name))
+            shards, loads = shard_relations(
+                relation_workload(bags_per_relation, tokenizer, masks), cli.num_shards
+            )
+            relations = shards[cli.shard]
+            print(f"Shards by workload (identity positions): "
+                  + " | ".join(f"{i}: {s} = {l}" for i, (s, l) in enumerate(zip(shards, loads))))
+
         print("\n=========================================================")
-        print(f" Avvio Elaborazione Modello: {model_name}")
+        print(f" Model: {model_name} | GPU: {cli.gpu} | relations: {relations or 'all'}")
         print("=========================================================\n")
 
         run_args = {
@@ -311,15 +394,24 @@ if __name__ == "__main__":
             "output_dir": str(RESULTS_DIR / model_name.split("/")[-1]),
             "output_prefix": "all",
             "max_seq_length": 128,
-            "no_cuda": False,
-            "gpus": "0",
-            "seed": 42,
-            "debug": 100000,
-            "batch_size": 20,
-            "num_batch": 1,
+            "no_cuda": cli.no_cuda,
+            "gpus": str(cli.gpu),
+            "relations": relations,
+            "seed": cli.seed,
+            "debug": cli.debug,
+            "batch_size": cli.batch_size,
+            "num_batch": cli.num_batch,
+            "get_base": not cli.no_base,
         }
-        full_timing_log.append({"model": model_name, "timing": run(run_args)})
+        full_timing_log.append({
+            "model": model_name, "gpu": cli.gpu, "relations": relations, "timing": run(run_args),
+        })
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    with open(RESULTS_DIR / "run_timing_log.json", "w", encoding="utf-8") as f:
+    log_name = "run_timing_log.json" if cli.shard is None else f"run_timing_log_shard{cli.shard}.json"
+    with open(RESULTS_DIR / log_name, "w", encoding="utf-8") as f:
         json.dump(full_timing_log, f, indent=2)
+
+
+if __name__ == "__main__":
+    main()
